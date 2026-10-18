@@ -9,7 +9,8 @@ struct MusicHomeView: View {
     @State private var selectedArtist: String?
     @State private var searchText = ""
     @State private var isEditingGenres = false
-    @State private var openSong: MusicIndexEntry?
+    // Um destino só: com dois `navigationDestination(item:)` na mesma tela, só o último abria.
+    @State private var route: MusicRoute?
     // A lista muda a cada visita, mas não pula enquanto o aluno rola.
     @State private var seed = UInt64.random(in: 0...UInt64.max)
 
@@ -53,12 +54,17 @@ struct MusicHomeView: View {
                 }
             }
         }
-        .navigationDestination(item: $openSong) { song in
-            YouTubeImportView(
-                initialLink: song.isShort ? "https://youtube.com/shorts/\(song.videoID)" : "https://www.youtube.com/watch?v=\(song.videoID)",
-                isShort: song.isShort,
-                catalogLesson: { try await MusicCatalogService.shared.lesson(for: song.videoID) }
-            )
+        .navigationDestination(item: $route) { route in
+            switch route {
+            case .shorts(let songs, let startID):
+                MusicShortsFeedView(songs: songs, startID: startID)
+            case .video(let song):
+                YouTubeImportView(
+                    initialLink: "https://www.youtube.com/watch?v=\(song.videoID)",
+                    isShort: false,
+                    catalogLesson: { try await MusicCatalogService.shared.lesson(for: song.videoID) }
+                )
+            }
         }
     }
 
@@ -231,16 +237,134 @@ struct MusicHomeView: View {
         } else if format == "short" {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)], spacing: 14) {
                 ForEach(list) { song in
-                    Button { openSong = song } label: { MusicShortCard(song: song) }
+                    Button { route = .shorts(list, startID: song.videoID) } label: { MusicShortCard(song: song) }
                         .buttonStyle(.plain)
                 }
             }
         } else {
             LazyVStack(spacing: 10) {
                 ForEach(list) { song in
-                    Button { openSong = song } label: { MusicVideoRow(song: song, isPracticed: progressStore.videos[song.videoID] != nil) }
+                    Button { route = song.isShort ? .shorts([song], startID: song.videoID) : .video(song) } label: { MusicVideoRow(song: song, isPracticed: progressStore.videos[song.videoID] != nil) }
                         .buttonStyle(.plain)
                 }
+            }
+        }
+    }
+}
+
+private enum MusicRoute: Hashable, Identifiable {
+    case video(MusicIndexEntry)
+    case shorts([MusicIndexEntry], startID: String)
+
+    var id: String {
+        switch self {
+        case .video(let song): "video-\(song.videoID)"
+        case .shorts(_, let startID): "shorts-\(startID)"
+        }
+    }
+}
+
+/// Shorts de música na mesma página da aba Shorts (`ShortLessonPage`): mesmo tamanho de caixa, escuta ativa e rolagem
+/// de um em um. As frases vêm da letra no catálogo; a página só aparece depois que a letra carregou.
+private struct MusicShortsFeedView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(AppModel.self) private var appModel
+    let songs: [MusicIndexEntry]
+    let startID: String
+    @State private var visibleID: String?
+    @State private var isScrolling = false
+    @State private var lessons: [String: PreparedShortLesson] = [:]
+    @State private var failedIDs: Set<String> = []
+    @State private var topInset: CGFloat = 0
+
+    private var visibleIndex: Int? { songs.firstIndex { $0.videoID == visibleID } }
+
+    var body: some View {
+        ZStack {
+            ShadowingTheme.ink.ignoresSafeArea()
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topInset = $0 }
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(songs.enumerated()), id: \.element.videoID) { index, song in
+                        page(for: song, index: index)
+                            .containerRelativeFrame([.horizontal, .vertical])
+                            .id(song.videoID)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollIndicators(.hidden)
+            .modifier(OneShortPerSwipe())
+            .scrollPosition(id: $visibleID)
+            .modifier(FeedScrollActivity(isScrolling: $isScrolling))
+            .scrollDismissesKeyboard(.interactively)
+            // Sem isto a página de cima aparecia na faixa do relógio.
+            .clipped()
+        }
+        .ignoresSafeArea(.keyboard)
+        .navigationBarBackButtonHidden()
+        // A barra de abas fica, como na aba Shorts: ela cobre a faixa de baixo onde o próximo Short começaria a aparecer.
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .tabBar)
+        .onAppear { if visibleID == nil { visibleID = startID } }
+        .task(id: visibleID) { await loadNeighbors() }
+    }
+
+    @ViewBuilder
+    private func page(for song: MusicIndexEntry, index: Int) -> some View {
+        let isVisible = visibleID == song.videoID
+        if let lesson = lessons[song.videoID] {
+            ShortLessonPage(
+                item: lesson.item,
+                position: index + 1,
+                total: songs.count,
+                isActive: isVisible && !isScrolling && scenePhase == .active && appModel.selectedTab == .music,
+                isVisible: isVisible,
+                shouldLoadPlayer: visibleIndex.map { abs($0 - index) <= 1 } ?? false,
+                preparedTranscript: lesson.transcript,
+                preparedPhrases: lesson.phrases,
+                isLayoutPreview: false,
+                onShuffle: { move(from: index) },
+                onSearch: {},
+                onRateDifficulty: { _ in },
+                onReact: { _ in },
+                onTypingChanged: { _ in },
+                isMusic: true,
+                onClose: { dismiss() },
+                topInset: topInset
+            )
+        } else {
+            VStack(spacing: 14) {
+                if failedIDs.contains(song.videoID) {
+                    Image(systemName: "music.note").font(.largeTitle).foregroundStyle(.secondary)
+                    Text("Não foi possível abrir a letra desta música.").font(.headline)
+                    Button("Próxima música") { move(from: index) }.buttonStyle(.borderedProminent)
+                } else {
+                    ProgressView().tint(ShadowingTheme.blue)
+                    Text("Preparando a letra…").foregroundStyle(.secondary)
+                }
+                Button("Voltar") { dismiss() }.buttonStyle(.bordered)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func move(from index: Int) {
+        guard songs.indices.contains(index + 1) else { return }
+        withAnimation(.easeOut(duration: 0.25)) { visibleID = songs[index + 1].videoID }
+    }
+
+    /// Carrega a letra da música visível e das vizinhas, para a rolagem não parar no carregamento.
+    private func loadNeighbors() async {
+        guard let center = visibleIndex ?? songs.firstIndex(where: { $0.videoID == startID }) else { return }
+        for index in [center, center + 1, center - 1] where songs.indices.contains(index) {
+            let videoID = songs[index].videoID
+            guard lessons[videoID] == nil, !failedIDs.contains(videoID) else { continue }
+            do {
+                lessons[videoID] = try await MusicCatalogService.shared.lesson(for: videoID)
+            } catch {
+                failedIDs.insert(videoID)
             }
         }
     }
@@ -311,8 +435,11 @@ private struct MusicThumbnail: View {
                 } placeholder: {
                     Image(systemName: "music.note").foregroundStyle(.secondary)
                 }
+                // A capa 4:3 cortada em 9:16 sai das bordas: sem isto, ela capturava o toque do card vizinho.
+                .allowsHitTesting(false)
             }
             .clipped()
+            .contentShape(Rectangle())
     }
 }
 

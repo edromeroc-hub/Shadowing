@@ -21,6 +21,7 @@ struct ShortsFeedView: View {
     @State private var isTypingResponse = false
     @State private var isSearchPresented = false
     @State private var pinnedShortIDs: Set<String> = []
+    @State private var topInset: CGFloat = 0
     var previewItems: [YouTubeShortItem]? = nil
     var previewTranscript: YouTubeTranscript? = nil
 
@@ -35,7 +36,9 @@ struct ShortsFeedView: View {
 
     var body: some View {
         ZStack {
+            // Lido num fundo que vai até o topo: dentro da área segura a margem vem zerada.
             ShadowingTheme.ink.ignoresSafeArea()
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topInset = $0 }
 
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
@@ -70,7 +73,8 @@ struct ShortsFeedView: View {
                                     lastHiddenWasDifficulty = false
                                 }
                             },
-                            onTypingChanged: { focused in isTypingResponse = focused }
+                            onTypingChanged: { focused in isTypingResponse = focused },
+                            topInset: topInset
                         )
                         .id(item.id)
                         }
@@ -344,7 +348,8 @@ private struct DiscoveryRequest: Equatable {
     }
 }
 
-private struct ShortLessonPage: View {
+/// Uma página de prática de Short. Também usada pela aba Músicas (`isMusic`), para os Shorts de música terem o mesmo tamanho e a mesma escuta ativa.
+struct ShortLessonPage: View {
     @Environment(AppModel.self) private var appModel
     @Environment(StudyProgressStore.self) private var progressStore
     let item: YouTubeShortItem
@@ -363,6 +368,16 @@ private struct ShortLessonPage: View {
     let onRateDifficulty: (ShortDifficultyRating) -> Void
     let onReact: (ShortReaction) -> Void
     let onTypingChanged: (Bool) -> Void
+    /// Música: sem curtir/dificuldade/ocultar (são sinais do feed de Shorts) e com "Seguir banda".
+    var isMusic = false
+    /// Botão de voltar no cabeçalho, quando a página abre fora da aba Shorts.
+    var onClose: (() -> Void)? = nil
+    /// Margem do topo da tela (faixa do relógio e da Dynamic Island). Em aparelhos com a ilha, a linha do cabeçalho
+    /// sai do topo: o card do vídeo começa logo abaixo da ilha e voltar/contador vão para a coluna à esquerda do vídeo.
+    var topInset: CGFloat = 0
+
+    private var usesIslandLayout: Bool { topInset >= 50 }
+    private var topPadding: CGFloat { usesIslandLayout ? 2 : 5 }
 
     @State private var playerController = YouTubePlayerController()
     @State private var transcript: YouTubeTranscript?
@@ -410,7 +425,7 @@ private struct ShortLessonPage: View {
             let layout = ShortPracticeLayout(
                 height: usableHeight,
                 width: max(1, geometry.size.width - 114),
-                headerHeight: headerHeight,
+                headerHeight: (usesIslandLayout ? 0 : headerHeight) + topPadding - 5,
                 panelChromeHeight: panelChromeHeight,
                 desiredContentHeight: panelContentHeight,
                 editing: isKeyboardPresented
@@ -419,12 +434,17 @@ private struct ShortLessonPage: View {
                 background
 
                 VStack(spacing: 6) {
-                    header
-                        .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+                    if !usesIslandLayout {
+                        header
+                            .fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+                    }
                     Spacer(minLength: 0)
                     HStack(spacing: 6) {
-                        Color.clear.frame(width: 44)
+                        Group {
+                            if usesIslandLayout { sideHeader } else { Color.clear }
+                        }
+                        .frame(width: 44, height: layout.videoHeight, alignment: .top)
                         player(height: layout.videoHeight)
                         ScrollView(.vertical) {
                             shortActions
@@ -442,7 +462,7 @@ private struct ShortLessonPage: View {
                         }
                 }
                 .padding(.horizontal, 7)
-                .padding(.top, 5)
+                .padding(.top, topPadding)
                 .padding(.bottom, 4)
                 .frame(height: usableHeight)
                 .frame(maxHeight: .infinity, alignment: .top)
@@ -517,7 +537,17 @@ private struct ShortLessonPage: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-                Text("SHADOWING SHORTS")
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
+                        .font(.headline)
+                        .frame(width: 36, height: 36)
+                        .background(.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Voltar")
+            }
+                Text(isMusic ? "SHADOWING MÚSICA" : "SHADOWING SHORTS")
                     .font(.caption2.bold())
                     .tracking(1.5)
                     .foregroundStyle(ShadowingTheme.blue)
@@ -531,7 +561,64 @@ private struct ShortLessonPage: View {
         .frame(minHeight: 24)
     }
 
+    /// Voltar e contador na coluna à esquerda do vídeo, quando o topo é da barra de status.
+    private var sideHeader: some View {
+        VStack(spacing: 8) {
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
+                        .font(.headline)
+                        .frame(width: 44, height: 44)
+                        .background(.white.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Voltar")
+            }
+            Text("\(position)/\(total)")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .accessibilityLabel("Short \(position) de \(total)")
+        }
+    }
+
+    @ViewBuilder
     private var shortActions: some View {
+        if isMusic {
+            musicActions
+        } else {
+            feedActions
+        }
+    }
+
+    private var musicActions: some View {
+        VStack(spacing: 10) {
+            Button(action: onShuffle) {
+                Image(systemName: "forward.end.fill")
+                    .frame(width: 44, height: 44)
+                    .background(.white.opacity(0.07), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Próxima música")
+
+            if let artist = item.creator {
+                let isFollowed = progressStore.musicPreferences?.followedArtists.contains(artist) == true
+                Button {
+                    progressStore.setMusicArtist(artist, followed: !isFollowed)
+                } label: {
+                    Image(systemName: isFollowed ? "star.fill" : "star")
+                        .foregroundStyle(isFollowed ? .yellow : .white)
+                        .frame(width: 44, height: 44)
+                        .background(.white.opacity(0.07), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFollowed ? "Deixar de seguir \(artist)" : "Seguir \(artist)")
+            }
+        }
+    }
+
+    private var feedActions: some View {
         VStack(spacing: 10) {
             Button(action: onSearch) {
                 Image(systemName: "magnifyingglass")
@@ -922,7 +1009,7 @@ private struct ShortLessonPage: View {
 }
 
 /// Um Short por gesto, sempre parando alinhado ao topo da página (nunca entre dois Shorts).
-private struct OneShortPerSwipe: ViewModifier {
+struct OneShortPerSwipe: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
@@ -932,7 +1019,7 @@ private struct OneShortPerSwipe: ViewModifier {
     }
 }
 
-private struct FeedScrollActivity: ViewModifier {
+struct FeedScrollActivity: ViewModifier {
     @Binding var isScrolling: Bool
 
     @ViewBuilder

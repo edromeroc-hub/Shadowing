@@ -134,7 +134,9 @@ struct YouTubeImportView: View {
 
     private func practiceSection(availableHeight: CGFloat, availableWidth: CGFloat, scrollProxy: ScrollViewProxy) -> some View {
         let compactEditing = isTypingResponse && availableHeight < 550
-        let videoHeight = min((availableWidth - 32) * (loadedIsShort ? 16 / 9 : 9 / 16), availableHeight * 0.32)
+        // Na escuta ativa as opções ocupam a caixa: título em 1 linha e vídeo menor, senão a frase com lacunas some.
+        let isChoosingWords = exerciseMode == .multipleChoice
+        let videoHeight = min((availableWidth - 32) * (loadedIsShort ? 16 / 9 : 9 / 16), availableHeight * (isChoosingWords ? 0.24 : 0.32))
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button { dismiss() } label: {
@@ -161,8 +163,8 @@ struct YouTubeImportView: View {
 
             VStack(alignment: .leading, spacing: 9) {
                 Text(transcript?.title ?? "Preparando seu vídeo…")
-                    .font(compactEditing ? .headline : .title3.weight(.bold))
-                    .lineLimit(compactEditing ? 1 : 2)
+                    .font(compactEditing || isChoosingWords ? .headline : .title3.weight(.bold))
+                    .lineLimit(compactEditing || isChoosingWords ? 1 : 2)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 10) {
@@ -319,8 +321,11 @@ struct YouTubeImportView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else if let activeListeningExercise {
+                            // Igual à aba Shorts: `completedPhrase` mostra a frase completa e a tradução ao terminar.
                             ActiveListeningExerciseView(
                                 exercise: activeListeningExercise,
+                                compact: true,
+                                completedPhrase: currentPhrase,
                                 onReplay: { playerController.play(phrase: currentPhrase) },
                                 onResult: { word, isCorrect in
                                     progressStore.recordListeningAttempt(word: word, isCorrect: isCorrect)
