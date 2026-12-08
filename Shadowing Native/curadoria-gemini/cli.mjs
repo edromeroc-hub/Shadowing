@@ -41,15 +41,22 @@ const itemDirectory = (id) => {
   return path.join(workDirectory, id);
 };
 
+// Na máquina Windows dedicada, `CURADORIA_REGISTRO` manda as gravações para fora do repositório:
+// o `git pull` automático não pode encontrar o `registro.jsonl` alterado. A leitura junta os dois.
+const externalRegistry = process.env.CURADORIA_REGISTRO || null;
+
 async function registry() {
-  try {
-    return (await readFile(registryPath, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
+  const entries = [];
+  for (const file of [registryPath, externalRegistry].filter(Boolean)) {
+    try {
+      entries.push(...(await readFile(file, 'utf8')).split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line)));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
   }
+  return entries;
 }
-const record = (entry) => appendFile(registryPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
+const record = (entry) => appendFile(externalRegistry || registryPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
 
 async function decided() {
   const latest = new Map();

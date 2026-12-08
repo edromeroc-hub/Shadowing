@@ -39,15 +39,26 @@ export async function youtubeKey() {
   return key;
 }
 
+// Conta de serviço ao lado do curator.env: o mesmo pacote serve no Windows, onde o caminho do Mac não existe.
+const siblingCredentials = path.join(path.dirname(configPath), 'firebase-service-account.json');
+
+async function readCredentials(values) {
+  if (values.FIREBASE_SERVICE_ACCOUNT) return values.FIREBASE_SERVICE_ACCOUNT;
+  for (const file of [values.GOOGLE_APPLICATION_CREDENTIALS, siblingCredentials].filter(Boolean)) {
+    try { return await readFile(file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  throw new Error(`Conta de serviço não encontrada (GOOGLE_APPLICATION_CREDENTIALS nem ${siblingCredentials}).`);
+}
+
 export async function firestore() {
   const values = await loadConfig();
-  if (values.FIREBASE_PROJECT_ID !== 'shadowing-commercial-edromero' || !(values.GOOGLE_APPLICATION_CREDENTIALS || values.FIREBASE_SERVICE_ACCOUNT)) {
-    throw new Error('FIREBASE_PROJECT_ID ou GOOGLE_APPLICATION_CREDENTIALS ausentes no curator.env.');
+  if (values.FIREBASE_PROJECT_ID !== 'shadowing-commercial-edromero') {
+    throw new Error('FIREBASE_PROJECT_ID ausente ou diferente de shadowing-commercial-edromero no curator.env.');
   }
   const { initializeApp, cert, getApps } = await import('firebase-admin/app');
   const { getFirestore } = await import('firebase-admin/firestore');
   if (!getApps().length) {
-    const credential = JSON.parse(values.FIREBASE_SERVICE_ACCOUNT || await readFile(values.GOOGLE_APPLICATION_CREDENTIALS, 'utf8'));
+    const credential = JSON.parse(await readCredentials(values));
     initializeApp({ credential: cert(credential), projectId: values.FIREBASE_PROJECT_ID });
   }
   return getFirestore();

@@ -112,8 +112,11 @@ Separado dos Shorts de fala: alimenta a aba **Músicas** do app.
 
 Decisão do dono (08/12/2026): o catálogo se atualiza sozinho, todo dia, com publicação automática, em **modo híbrido**: o YouTube não entrega legendas para IPs de datacenter (teste no Actions: 0 de 5; no Mac: 5 de 5).
 
-- **Nuvem** (`.github/workflows/curadoria.yml`, 06h17): `node cli.mjs descobrir` acha os candidatos pela API oficial e grava a fila `curationQueue/{videoID}` no Firestore.
-- **Mac** (`node servico.mjs instalar`, launchd a cada 3 h e ao ligar): `node cli.mjs processar` baixa as legendas da fila, publica ou recusa e tira da fila o que decidiu. Entradas com mais de 7 dias saem da fila sem processar. `node servico.mjs situacao` / `remover`.
+**Onde roda hoje:** numa máquina Windows dedicada, ligada 24 h (`windows/LEIA-ME-AGENTE.md`). A tarefa `ShadowingCuradoria` roda `windows/rodar.ps1` a cada 3 h: `git pull`, `descobrir` 1×/dia, `processar` toda vez, `refrescar` 1×/semana. Os workflows `curadoria.yml` e `curadoria-semanal.yml` ficam **desligados** no GitHub (ligados junto com o Windows, os dois gravariam o índice ao mesmo tempo). O serviço do Mac (`servico.mjs`) foi removido; serve de reserva.
+
+- `node cli.mjs descobrir`: acha os candidatos pela API oficial e grava a fila `curationQueue/{videoID}` no Firestore. Funciona de qualquer IP.
+- `node cli.mjs processar`: baixa as legendas da fila, publica ou recusa e tira da fila o que decidiu. Entradas com mais de 7 dias saem da fila sem processar. Precisa de IP residencial.
+- `CURADORIA_REGISTRO=<arquivo>`: grava o registro fora do repositório (a máquina Windows usa isso para o `git pull` nunca conflitar).
 - Se nenhuma legenda baixar e 3 falharem seguidas, a rodada para como "bloqueio" e **não recusa nada**.
 
 - `node cli.mjs auto [--max N] [--buscas N] [--canais N] [--dry-run]` (descobrir + processar na mesma máquina; só onde as legendas baixam): descobre Shorts recentes nos canais confiáveis (≥ 5 Shorts já no catálogo) e Shorts em alta por tema (busca por views dos últimos 14 dias, temas mais magros primeiro), baixa a legenda, divide em frases (`lib/phrases.mjs`), valida e publica. Só publica o que não gera ERRO nem AVISO; um candidato por vez; para no primeiro HTTP 429.
