@@ -1,0 +1,20 @@
+# Passo 0: confere se o GitHub Actions consegue baixar legendas do YouTube (IPs de datacenter costumam levar 429).
+# Não usa segredos nem grava nada. Rode à mão em Actions → "Curadoria: teste de legendas" → Run workflow.
+name: "Curadoria: teste de legendas"
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: "Shadowing Native/curadoria-gemini"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node cli.mjs testar-legendas

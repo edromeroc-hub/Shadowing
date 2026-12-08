@@ -1,0 +1,48 @@
+# Curadoria automática dos Shorts em alta: publica em approvedShorts e atualiza o índice do catálogo.
+# Segredos do repositório (Settings → Secrets and variables → Actions):
+#   YOUTUBE_DATA_API_KEY       chave da YouTube Data API v3
+#   FIREBASE_SERVICE_ACCOUNT   JSON da conta de serviço do projeto shadowing-commercial-edromero
+name: "Curadoria: Shorts em alta"
+on:
+  schedule:
+    - cron: "17 9 * * *" # todo dia, 06h17 de Brasília
+  workflow_dispatch:
+    inputs:
+      max:
+        description: "Máximo de Shorts publicados nesta rodada"
+        default: "60"
+      simular:
+        description: "Só simular (não publica nada)"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: curadoria
+  cancel-in-progress: false
+jobs:
+  auto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: "Shadowing Native/curadoria-gemini"
+    env:
+      YOUTUBE_DATA_API_KEY: ${{ secrets.YOUTUBE_DATA_API_KEY }}
+      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: "Shadowing Native/curadoria-gemini/package-lock.json"
+      - run: npm ci
+      - run: npm test
+      - name: Curadoria automática
+        env:
+          MAXIMO: ${{ inputs.max || '60' }}
+          SIMULAR: ${{ inputs.simular && '--dry-run' || '' }}
+        run: |
+          case "$MAXIMO" in ''|*[!0-9]*) MAXIMO=60 ;; esac
+          node cli.mjs auto --max "$MAXIMO" $SIMULAR

@@ -4,8 +4,12 @@
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runAuto } from './lib/auto.mjs';
+import { coverage, indexRow, mergeRows, trendScore } from './lib/catalog-index.mjs';
 import { firestore, youtubeKey } from './lib/config.mjs';
 import { appWouldAccept, buildLesson } from './lib/lesson.mjs';
+import { addIndexRows, addRejected, loadIndexRows, loadRejected, saveIndexRows } from './lib/state.mjs';
+import { channelsForToday, searchesForToday, selectCandidates, trustedChannels } from './lib/trending.mjs';
 import { buildTimedWords, fetchCaptions, formatWordsForReading, speechStats } from './lib/words.mjs';
 import { channelShorts, findChannel, searchShorts, videoInfo } from './lib/youtube-data.mjs';
 
@@ -14,7 +18,13 @@ const workDirectory = path.join(root, 'trabalho');
 const registryPath = path.join(root, 'registro.jsonl');
 const [command, ...args] = process.argv.slice(2);
 const flags = new Set(args.filter((arg) => arg.startsWith('--')));
-const positional = args.filter((arg) => !arg.startsWith('--'));
+// `--max 60`: opção com valor. O valor sai da lista de posicionais.
+const valued = new Map();
+for (const name of ['--max', '--buscas', '--canais']) {
+  const at = args.indexOf(name);
+  if (at >= 0 && /^\d+$/.test(args[at + 1] || '')) valued.set(name, Number(args[at + 1]));
+}
+const positional = args.filter((arg, at) => !arg.startsWith('--') && !valued.has(args[at - 1]));
 
 const readJSON = async (file, fallback = null) => {
   try { return JSON.parse(await readFile(file, 'utf8')); } catch (error) {
@@ -185,6 +195,140 @@ const commands = {
     await (await firestore()).collection('approvedShorts').doc(id).delete();
     await record({ videoID: id, action: 'despublicado', reason: reason.join(' ') || null });
     console.log(`DESPUBLICADO ${id}`);
+  },
+
+  // Curadoria automática dos Shorts em alta. Roda no Mac ou no GitHub Actions; o estado fica no Firestore.
+  async auto() {
+    const dryRun = flags.has('--dry-run');
+    const key = await youtubeKey();
+    const db = await firestore();
+    const rows = await loadIndexRows(db);
+    if (!rows.length) throw new Error('Índice vazio. Rode antes: node cli.mjs indice --local');
+    const known = new Set(rows.map((row) => row.v));
+    const rejected = await loadRejected(db);
+    for (const [id, action] of await decided()) (action === 'publicado' ? known : rejected).add(id);
+    const cover = coverage(rows);
+    const now = Date.now();
+
+    const tagged = new Map();
+    const tag = (ids, interests, source) => {
+      for (const id of ids) if (!known.has(id) && !rejected.has(id) && !tagged.has(id)) tagged.set(id, { interests, source });
+    };
+    let quotaHit = false;
+    const guarded = async (task) => {
+      if (quotaHit) return [];
+      try { return await task(); } catch (error) {
+        if (error.status === 403) { quotaHit = true; console.log('Cota da API do YouTube esgotada: sigo com o que já foi encontrado.'); }
+        else console.log(`Aviso: ${error.message}`);
+        return [];
+      }
+    };
+    const channels = channelsForToday(trustedChannels(rows), { now, perDay: valued.get('--canais') ?? 40 });
+    for (const channel of channels) tag((await guarded(() => channelShorts(key, channel.channelID, { max: 12 }))).slice(0, 12), channel.interests, 'channel');
+    const searches = searchesForToday(cover, { now, perDay: valued.get('--buscas') ?? 12 });
+    for (const search of searches) tag(await guarded(() => searchShorts(key, search.query, { days: 14 })), [search.interest], 'search');
+    console.log(`Descoberta: ${channels.length} canais confiáveis, ${searches.length} buscas (${searches.map((search) => search.interest).join(', ')}) → ${tagged.size} vídeos inéditos.`);
+
+    const infos = (await guarded(() => videoInfo(key, [...tagged.keys()]))).map((info) => ({ ...info, ...tagged.get(info.videoID) }));
+    const candidates = selectCandidates(infos, { known, rejected, coverage: cover, now });
+    console.log(`Candidatos em alta ou recentes: ${candidates.length}.\n`);
+
+    const { FieldValue } = await import('firebase-admin/firestore');
+    const result = await runAuto({
+      candidates, dryRun, max: valued.get('--max') ?? 60, now: new Date(now),
+      deps: {
+        fetchCaptions,
+        log: (text) => console.log(text),
+        reject: (videoID, reason) => record({ videoID, action: 'rejeitado', reason, by: 'auto' }),
+        publish: async (videoID, document, payload) => {
+          await db.collection('approvedShorts').doc(videoID).create({ ...document, verifiedAt: FieldValue.serverTimestamp() });
+          await record({ videoID, action: 'publicado', level: payload.level, interests: payload.interests, title: payload.title, channel: payload.channel, updated: false, by: 'auto' });
+        },
+      },
+    });
+    if (!dryRun) {
+      await addIndexRows(db, result.rows);
+      await addRejected(db, result.rejected.map((entry) => entry.videoID));
+    }
+    console.log(`\n${dryRun ? 'Simulação' : 'Rodada'}: ${result.published.length} publicado(s), ${result.rejected.length} recusado(s)${result.stoppedBy ? `, parou por ${result.stoppedBy}` : ''}.`);
+  },
+
+  // Reconstrói o índice do catálogo. `--local` usa as cópias em trabalho/ (sem ler o Firestore inteiro).
+  async indice() {
+    const db = await firestore();
+    const built = [];
+    if (flags.has('--local')) {
+      const latest = new Map();
+      for (const entry of await registry()) latest.set(entry.videoID, entry);
+      for (const entry of latest.values()) {
+        if (entry.action !== 'publicado') continue;
+        const payload = await readJSON(path.join(workDirectory, entry.videoID, 'documento.json'));
+        if (appWouldAccept(payload)) built.push(indexRow(payload, { addedAt: entry.at }));
+      }
+    } else {
+      const snapshot = await db.collection('approvedShorts').where('status', '==', 'approved').get();
+      for (const document of snapshot.docs) {
+        const data = document.data();
+        let payload = null;
+        try { payload = JSON.parse(data.payload); } catch { /* documento fora do formato: fica fora do índice */ }
+        if (!appWouldAccept(payload) || payload.videoID !== document.id) continue;
+        built.push(indexRow(payload, { publishedAt: data.publishedAt, views: data.views, addedAt: data.verifiedAt?.toMillis?.() }));
+      }
+    }
+    // Mantém o que só a atualização semanal sabe (publicação, em alta, engajamento, indisponível).
+    const previous = new Map((await loadIndexRows(db)).map((row) => [row.v, row]));
+    const rows = built.map((row) => {
+      const { p, t, e, x } = previous.get(row.v) || {};
+      return { ...Object.fromEntries(Object.entries({ p, t, e, x }).filter(([, value]) => value != null)), ...row };
+    });
+    const cover = coverage(rows);
+    console.log(`${rows.length} Shorts no índice. Por tema: ${Object.entries(cover).sort((a, b) => a[1].total - b[1].total).map(([interest, count]) => `${interest} ${count.total}`).join(', ')}`);
+    if (flags.has('--dry-run')) return;
+    const documents = await saveIndexRows(db, rows);
+    for (const document of documents) console.log(`${document.id}: ${document.data.count} linhas, ${Math.round(document.data.rows.length / 1024)} KB`);
+    if (flags.has('--semear-recusados')) {
+      const seeded = [...await decided()].filter(([, action]) => action === 'rejeitado' || action === 'despublicado').map(([id]) => id);
+      await addRejected(db, seeded);
+      console.log(`${seeded.length} recusados gravados em curationState.`);
+    }
+  },
+
+  // Atualização semanal: views e data de publicação de todo o catálogo, e marca o que saiu do ar. Não apaga nada.
+  async refrescar() {
+    const key = await youtubeKey();
+    const db = await firestore();
+    const rows = await loadIndexRows(db);
+    const infos = new Map((await videoInfo(key, rows.map((row) => row.v))).map((info) => [info.videoID, info]));
+    const now = Date.now();
+    let unavailable = 0;
+    const updated = rows.map((row) => {
+      const info = infos.get(row.v);
+      const { x, ...rest } = row;
+      if (!info || info.short.reason === 'não incorporável') { unavailable += 1; return { ...rest, x: true }; }
+      return { ...rest, p: Math.floor(Date.parse(info.publishedAt) / 86400000), t: trendScore(info, now) };
+    });
+    console.log(`${updated.length} Shorts conferidos, ${unavailable} indisponível(is) marcados no índice.`);
+    if (!flags.has('--dry-run')) await saveIndexRows(db, mergeRows([], updated));
+  },
+
+  // Confere se esta máquina consegue baixar legendas (o YouTube costuma bloquear IPs de datacenter). Sem credenciais.
+  async 'testar-legendas'() {
+    const latest = new Map();
+    for (const entry of await registry()) latest.set(entry.videoID, entry.action);
+    const ids = [...latest].filter(([, action]) => action === 'publicado').map(([id]) => id).slice(-5);
+    let passed = 0;
+    for (const id of ids) {
+      try {
+        const timed = buildTimedWords(await fetchCaptions(id));
+        passed += timed.words.length > 0 ? 1 : 0;
+        console.log(`OK    ${id}: ${timed.words.length} palavras (${timed.timingQuality})`);
+      } catch (error) {
+        console.log(`FALHA ${id}: ${error.message}`);
+        if (error.code === 'RATE_LIMITED') break;
+      }
+    }
+    console.log(`\n${passed} de ${ids.length} legendas baixadas.`);
+    if (passed < 3) process.exitCode = 1;
   },
 
   async situacao() {

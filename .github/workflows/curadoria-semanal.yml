@@ -1,0 +1,30 @@
+# Atualização semanal do índice: views e data de publicação de todo o catálogo, e marca o que saiu do ar.
+name: "Curadoria: atualização semanal"
+on:
+  schedule:
+    - cron: "41 8 * * 1" # segunda, 05h41 de Brasília
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: curadoria
+  cancel-in-progress: false
+jobs:
+  refrescar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: "Shadowing Native/curadoria-gemini"
+    env:
+      YOUTUBE_DATA_API_KEY: ${{ secrets.YOUTUBE_DATA_API_KEY }}
+      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: "Shadowing Native/curadoria-gemini/package-lock.json"
+      - run: npm ci
+      - run: node cli.mjs refrescar

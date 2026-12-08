@@ -107,3 +107,13 @@ Separado dos Shorts de fala: alimenta a aba **Músicas** do app.
 - Estilos aceitos (os mesmos do app): `pop`, `rock`, `metal`, `country`, `rnb`, `hiphop`, `indie`, `acoustic`, `classics`, `gospel`, `jazz`, `electronic`, `reggae`. Estilo sem músicas aparece no app como "em breve"; publicar no estilo libera ele.
 - **Índice** `approvedMusic/_index`: resumo de todas as músicas (artista, música, estilos, formato). O app lê só esse documento para montar a busca, os estilos e as bandas, e baixa a letra só da música aberta. Depois de publicar ou despublicar música por outro caminho, rode `node musica_cli.mjs indice`.
 - O nome da banda no app vem do canal do artista; o título é limpo de "Artista - … (Official Video)".
+
+## Curadoria automática dos Shorts em alta (`auto`)
+
+Decisão do dono (08/12/2026): o catálogo se atualiza sozinho, todo dia, pelo GitHub Actions (`.github/workflows/curadoria.yml`), com publicação automática.
+
+- `node cli.mjs auto [--max N] [--buscas N] [--canais N] [--dry-run]`: descobre Shorts recentes nos canais confiáveis (≥ 5 Shorts já no catálogo) e Shorts em alta por tema (busca por views dos últimos 14 dias, temas mais magros primeiro), baixa a legenda, divide em frases (`lib/phrases.mjs`), valida e publica. Só publica o que não gera ERRO nem AVISO; um candidato por vez; para no primeiro HTTP 429.
+- **Índice** `approvedShorts/_index_<nível>_<n>` (`lib/catalog-index.mjs`): uma linha por Short (temas, canal, data, em alta, ritmo, duração, frases). É o estado da curadoria automática e a base do feed do app. `node cli.mjs indice` reconstrói (use `--local` para montar pelas cópias em `trabalho/`); `node cli.mjs refrescar` atualiza views/data e marca vídeos fora do ar (`x`), sem apagar nada.
+- Recusados da rodada automática ficam em `curationState/rejected_*` no Firestore (o Actions não tem o `registro.jsonl` local atualizado).
+- Depois de publicar ou despublicar à mão, rode `node cli.mjs indice` para o índice refletir a mudança.
+- `node cli.mjs testar-legendas`: confere se a máquina consegue baixar legendas (sem credenciais).
