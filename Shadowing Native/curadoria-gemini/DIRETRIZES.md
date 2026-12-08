@@ -110,9 +110,13 @@ Separado dos Shorts de fala: alimenta a aba **Músicas** do app.
 
 ## Curadoria automática dos Shorts em alta (`auto`)
 
-Decisão do dono (08/12/2026): o catálogo se atualiza sozinho, todo dia, pelo GitHub Actions (`.github/workflows/curadoria.yml`), com publicação automática.
+Decisão do dono (08/12/2026): o catálogo se atualiza sozinho, todo dia, com publicação automática, em **modo híbrido**: o YouTube não entrega legendas para IPs de datacenter (teste no Actions: 0 de 5; no Mac: 5 de 5).
 
-- `node cli.mjs auto [--max N] [--buscas N] [--canais N] [--dry-run]`: descobre Shorts recentes nos canais confiáveis (≥ 5 Shorts já no catálogo) e Shorts em alta por tema (busca por views dos últimos 14 dias, temas mais magros primeiro), baixa a legenda, divide em frases (`lib/phrases.mjs`), valida e publica. Só publica o que não gera ERRO nem AVISO; um candidato por vez; para no primeiro HTTP 429.
+- **Nuvem** (`.github/workflows/curadoria.yml`, 06h17): `node cli.mjs descobrir` acha os candidatos pela API oficial e grava a fila `curationQueue/{videoID}` no Firestore.
+- **Mac** (`node servico.mjs instalar`, launchd a cada 3 h e ao ligar): `node cli.mjs processar` baixa as legendas da fila, publica ou recusa e tira da fila o que decidiu. Entradas com mais de 7 dias saem da fila sem processar. `node servico.mjs situacao` / `remover`.
+- Se nenhuma legenda baixar e 3 falharem seguidas, a rodada para como "bloqueio" e **não recusa nada**.
+
+- `node cli.mjs auto [--max N] [--buscas N] [--canais N] [--dry-run]` (descobrir + processar na mesma máquina; só onde as legendas baixam): descobre Shorts recentes nos canais confiáveis (≥ 5 Shorts já no catálogo) e Shorts em alta por tema (busca por views dos últimos 14 dias, temas mais magros primeiro), baixa a legenda, divide em frases (`lib/phrases.mjs`), valida e publica. Só publica o que não gera ERRO nem AVISO; um candidato por vez; para no primeiro HTTP 429.
 - **Índice** `approvedShorts/_index_<nível>_<n>` (`lib/catalog-index.mjs`): uma linha por Short (temas, canal, data, em alta, ritmo, duração, frases). É o estado da curadoria automática e a base do feed do app. `node cli.mjs indice` reconstrói (use `--local` para montar pelas cópias em `trabalho/`); `node cli.mjs refrescar` atualiza views/data e marca vídeos fora do ar (`x`), sem apagar nada.
 - Recusados da rodada automática ficam em `curationState/rejected_*` no Firestore (o Actions não tem o `registro.jsonl` local atualizado).
 - Depois de publicar ou despublicar à mão, rode `node cli.mjs indice` para o índice refletir a mudança.

@@ -8,7 +8,7 @@ import { runAuto } from './lib/auto.mjs';
 import { coverage, indexRow, mergeRows, trendScore } from './lib/catalog-index.mjs';
 import { firestore, youtubeKey } from './lib/config.mjs';
 import { appWouldAccept, buildLesson } from './lib/lesson.mjs';
-import { addIndexRows, addRejected, loadIndexRows, loadRejected, saveIndexRows } from './lib/state.mjs';
+import { addIndexRows, addRejected, enqueue, loadIndexRows, loadQueue, loadRejected, orderQueue, removeFromQueue, saveIndexRows } from './lib/state.mjs';
 import { channelsForToday, searchesForToday, selectCandidates, trustedChannels } from './lib/trending.mjs';
 import { buildTimedWords, fetchCaptions, formatWordsForReading, speechStats } from './lib/words.mjs';
 import { channelShorts, findChannel, searchShorts, videoInfo } from './lib/youtube-data.mjs';
@@ -81,6 +81,70 @@ async function showCandidates(ids) {
     console.log(`${row.videoID} | ${row.status} | ${row.short.seconds}s | cat ${row.categoryId} | áudio ${row.audioLanguage || '?'} | ${row.views.toLocaleString('en-US')} views | ${row.channel} | ${row.title}`);
   }
   console.log(`\n${rows.filter((row) => row.status === 'novo').length} novo(s) de ${rows.length}. Lista salva em trabalho/candidatos.json.`);
+}
+
+// Estado da curadoria automática, igual no Mac e na nuvem: índice + recusados no Firestore, mais o registro local se houver.
+async function curationState() {
+  const db = await firestore();
+  const rows = await loadIndexRows(db);
+  if (!rows.length) throw new Error('Índice vazio. Rode antes: node cli.mjs indice --local');
+  const known = new Set(rows.map((row) => row.v));
+  const rejected = await loadRejected(db);
+  for (const [id, action] of await decided()) (action === 'publicado' ? known : rejected).add(id);
+  return { db, rows, known, rejected, cover: coverage(rows), now: Date.now() };
+}
+
+// Canais confiáveis + buscas por tema → candidatos em alta, ordenados (tema mais magro primeiro). Só API oficial.
+async function discover({ rows, known, rejected, cover, now }) {
+  const key = await youtubeKey();
+  const tagged = new Map();
+  const tag = (ids, interests, source) => {
+    for (const id of ids) if (!known.has(id) && !rejected.has(id) && !tagged.has(id)) tagged.set(id, { interests, source });
+  };
+  let quotaHit = false;
+  const guarded = async (task) => {
+    if (quotaHit) return [];
+    try { return await task(); } catch (error) {
+      if (error.status === 403) { quotaHit = true; console.log('Cota da API do YouTube esgotada: sigo com o que já foi encontrado.'); }
+      else console.log(`Aviso: ${error.message}`);
+      return [];
+    }
+  };
+  const channels = channelsForToday(trustedChannels(rows), { now, perDay: valued.get('--canais') ?? 40 });
+  for (const channel of channels) tag((await guarded(() => channelShorts(key, channel.channelID, { max: 12 }))).slice(0, 12), channel.interests, 'channel');
+  const searches = searchesForToday(cover, { now, perDay: valued.get('--buscas') ?? 12 });
+  for (const search of searches) tag(await guarded(() => searchShorts(key, search.query, { days: 14 })), [search.interest], 'search');
+  console.log(`Descoberta: ${channels.length} canais confiáveis, ${searches.length} buscas (${searches.map((search) => search.interest).join(', ')}) → ${tagged.size} vídeos inéditos.`);
+
+  const infos = (await guarded(() => videoInfo(key, [...tagged.keys()]))).map((info) => ({ ...info, ...tagged.get(info.videoID) }));
+  const candidates = selectCandidates(infos, { known, rejected, coverage: cover, now });
+  console.log(`Candidatos em alta ou recentes: ${candidates.length}.`);
+  return candidates;
+}
+
+// Legenda → aula → publica ou recusa. Precisa de uma máquina que consiga baixar legendas.
+async function processCandidates({ db, now }, candidates) {
+  const dryRun = flags.has('--dry-run');
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const result = await runAuto({
+    candidates, dryRun, max: valued.get('--max') ?? 60, now: new Date(now),
+    deps: {
+      fetchCaptions,
+      log: (text) => console.log(text),
+      reject: (videoID, reason) => record({ videoID, action: 'rejeitado', reason, by: 'auto' }),
+      publish: async (videoID, document, payload) => {
+        await db.collection('approvedShorts').doc(videoID).create({ ...document, verifiedAt: FieldValue.serverTimestamp() });
+        await record({ videoID, action: 'publicado', level: payload.level, interests: payload.interests, title: payload.title, channel: payload.channel, updated: false, by: 'auto' });
+      },
+    },
+  });
+  if (!dryRun) {
+    await addIndexRows(db, result.rows);
+    await addRejected(db, result.rejected.map((entry) => entry.videoID));
+  }
+  console.log(`\n${dryRun ? 'Simulação' : 'Rodada'}: ${result.published.length} publicado(s), ${result.rejected.length} recusado(s)${result.stoppedBy ? `, parou por ${result.stoppedBy}` : ''}.`);
+  if (result.stoppedBy === 'bloqueio') process.exitCode = 1;
+  return result;
 }
 
 const commands = {
@@ -197,60 +261,34 @@ const commands = {
     console.log(`DESPUBLICADO ${id}`);
   },
 
-  // Curadoria automática dos Shorts em alta. Roda no Mac ou no GitHub Actions; o estado fica no Firestore.
+  // Curadoria automática dos Shorts em alta, tudo numa máquina só (precisa conseguir baixar legendas: Mac, não datacenter).
   async auto() {
-    const dryRun = flags.has('--dry-run');
-    const key = await youtubeKey();
-    const db = await firestore();
-    const rows = await loadIndexRows(db);
-    if (!rows.length) throw new Error('Índice vazio. Rode antes: node cli.mjs indice --local');
-    const known = new Set(rows.map((row) => row.v));
-    const rejected = await loadRejected(db);
-    for (const [id, action] of await decided()) (action === 'publicado' ? known : rejected).add(id);
-    const cover = coverage(rows);
-    const now = Date.now();
+    const state = await curationState();
+    const candidates = await discover(state);
+    await processCandidates(state, candidates);
+  },
 
-    const tagged = new Map();
-    const tag = (ids, interests, source) => {
-      for (const id of ids) if (!known.has(id) && !rejected.has(id) && !tagged.has(id)) tagged.set(id, { interests, source });
-    };
-    let quotaHit = false;
-    const guarded = async (task) => {
-      if (quotaHit) return [];
-      try { return await task(); } catch (error) {
-        if (error.status === 403) { quotaHit = true; console.log('Cota da API do YouTube esgotada: sigo com o que já foi encontrado.'); }
-        else console.log(`Aviso: ${error.message}`);
-        return [];
-      }
-    };
-    const channels = channelsForToday(trustedChannels(rows), { now, perDay: valued.get('--canais') ?? 40 });
-    for (const channel of channels) tag((await guarded(() => channelShorts(key, channel.channelID, { max: 12 }))).slice(0, 12), channel.interests, 'channel');
-    const searches = searchesForToday(cover, { now, perDay: valued.get('--buscas') ?? 12 });
-    for (const search of searches) tag(await guarded(() => searchShorts(key, search.query, { days: 14 })), [search.interest], 'search');
-    console.log(`Descoberta: ${channels.length} canais confiáveis, ${searches.length} buscas (${searches.map((search) => search.interest).join(', ')}) → ${tagged.size} vídeos inéditos.`);
+  // Modo híbrido, parte da nuvem: descobre e põe na fila. Não baixa legendas.
+  async descobrir() {
+    const state = await curationState();
+    const queued = new Set((await loadQueue(state.db)).map((entry) => entry.id));
+    const candidates = (await discover(state)).filter((info) => !queued.has(info.videoID));
+    if (flags.has('--dry-run')) { console.log(`Simulação: ${candidates.length} entrariam na fila.`); return; }
+    await enqueue(state.db, candidates);
+    console.log(`${candidates.length} vídeo(s) na fila (${queued.size} já estavam).`);
+  },
 
-    const infos = (await guarded(() => videoInfo(key, [...tagged.keys()]))).map((info) => ({ ...info, ...tagged.get(info.videoID) }));
-    const candidates = selectCandidates(infos, { known, rejected, coverage: cover, now });
-    console.log(`Candidatos em alta ou recentes: ${candidates.length}.\n`);
-
-    const { FieldValue } = await import('firebase-admin/firestore');
-    const result = await runAuto({
-      candidates, dryRun, max: valued.get('--max') ?? 60, now: new Date(now),
-      deps: {
-        fetchCaptions,
-        log: (text) => console.log(text),
-        reject: (videoID, reason) => record({ videoID, action: 'rejeitado', reason, by: 'auto' }),
-        publish: async (videoID, document, payload) => {
-          await db.collection('approvedShorts').doc(videoID).create({ ...document, verifiedAt: FieldValue.serverTimestamp() });
-          await record({ videoID, action: 'publicado', level: payload.level, interests: payload.interests, title: payload.title, channel: payload.channel, updated: false, by: 'auto' });
-        },
-      },
-    });
-    if (!dryRun) {
-      await addIndexRows(db, result.rows);
-      await addRejected(db, result.rejected.map((entry) => entry.videoID));
-    }
-    console.log(`\n${dryRun ? 'Simulação' : 'Rodada'}: ${result.published.length} publicado(s), ${result.rejected.length} recusado(s)${result.stoppedBy ? `, parou por ${result.stoppedBy}` : ''}.`);
+  // Modo híbrido, parte do Mac: baixa as legendas da fila, publica ou recusa, e tira da fila o que foi decidido.
+  async processar() {
+    const state = await curationState();
+    const { candidates, stale } = orderQueue(await loadQueue(state.db));
+    const pending = candidates.filter((info) => !state.known.has(info.videoID) && !state.rejected.has(info.videoID));
+    const done = [...stale, ...candidates.filter((info) => !pending.includes(info)).map((info) => info.videoID)];
+    console.log(`Fila: ${pending.length} para processar, ${done.length} vencido(s) ou já decidido(s).`);
+    if (!flags.has('--dry-run')) await removeFromQueue(state.db, done);
+    if (!pending.length) return;
+    const result = await processCandidates(state, pending);
+    if (!flags.has('--dry-run')) await removeFromQueue(state.db, [...result.published, ...result.rejected].map((item) => item.videoID));
   },
 
   // Reconstrói o índice do catálogo. `--local` usa as cópias em trabalho/ (sem ler o Firestore inteiro).

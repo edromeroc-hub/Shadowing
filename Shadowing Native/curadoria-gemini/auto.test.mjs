@@ -4,6 +4,7 @@ import { levelsForPace, prepareLesson, runAuto } from './lib/auto.mjs';
 import { coverage, indexDocuments, indexRow, mergeRows, parseIndexDocuments, trendScore } from './lib/catalog-index.mjs';
 import { autoPlanPhrases } from './lib/phrases.mjs';
 import { channelsForToday, searchesForToday, selectCandidates, trustedChannels, viewsPerHour } from './lib/trending.mjs';
+import { orderQueue, queueEntry } from './lib/state.mjs';
 import { RateLimitedError } from './lib/words.mjs';
 
 const NOW = Date.parse('2026-12-08T12:00:00Z');
@@ -156,4 +157,44 @@ test('rodada automática publica, registra recusas e para no primeiro 429', asyn
   const simulated = await runAuto({ candidates: candidates.slice(0, 2), dryRun: true, max: 1, now: new Date(NOW), deps: { ...deps, publish: async () => { dry.published += 1; }, reject: async () => { dry.rejected += 1; } } });
   assert.deepEqual([simulated.published.length, dry.published, dry.rejected], [1, 0, 0], 'simulação não grava nada');
   assert.equal(simulated.stoppedBy, 'limite');
+});
+
+test('bloqueio de IP: legendas que nunca baixam não viram recusa', async () => {
+  const rejected = [];
+  const deps = {
+    fetchCaptions: async () => { throw new Error('Sem legenda em inglês'); },
+    publish: async () => { throw new Error('não deveria publicar'); },
+    reject: async (id) => { rejected.push(id); },
+    log: () => {},
+  };
+  const candidates = ['bloqueado01', 'bloqueado02', 'bloqueado03', 'bloqueado04'].map((id) => info(id));
+  const result = await runAuto({ candidates, deps, now: new Date(NOW) });
+  assert.equal(result.stoppedBy, 'bloqueio');
+  assert.deepEqual([rejected, result.rejected], [[], []]);
+});
+
+test('falhas antes da primeira legenda boa viram recusa quando uma baixa', async () => {
+  const rejected = [];
+  const deps = {
+    fetchCaptions: async (id) => { if (id.startsWith('sem')) throw new Error('Sem legenda em inglês'); return captions(); },
+    publish: async () => {},
+    reject: async (id) => { rejected.push(id); },
+    log: () => {},
+  };
+  const candidates = ['semlegenda1', 'semlegenda2', 'boaaaaaaaaa'].map((id) => info(id));
+  const result = await runAuto({ candidates, deps, now: new Date(NOW) });
+  assert.equal(result.stoppedBy, null);
+  assert.deepEqual(rejected, ['semlegenda1', 'semlegenda2']);
+  assert.deepEqual(result.published.map((item) => item.videoID), ['boaaaaaaaaa']);
+});
+
+test('fila: mais antiga primeiro, ordem da rodada mantida, vencidos e corrompidos saem', () => {
+  const entry = (id, rank, ageHours) => ({ id, ...queueEntry(info(id), rank, NOW - ageHours * HOUR) });
+  const { candidates, stale } = orderQueue([
+    entry('hoje0000001', 1, 1), entry('hoje0000000', 0, 1), entry('ontem000000', 0, 25),
+    entry('velho000000', 0, 24 * 8), { id: 'quebrado000', info: '{', rank: 0, queuedAt: NOW },
+  ], { now: NOW });
+  assert.deepEqual(candidates.map((item) => item.videoID), ['ontem000000', 'hoje0000000', 'hoje0000001']);
+  assert.deepEqual(stale.sort(), ['quebrado000', 'velho000000']);
+  assert.equal(candidates[0].interests[0], 'streetInterviews');
 });

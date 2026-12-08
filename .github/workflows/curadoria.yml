@@ -1,4 +1,6 @@
-# Curadoria automática dos Shorts em alta: publica em approvedShorts e atualiza o índice do catálogo.
+# Curadoria dos Shorts em alta, modo híbrido: aqui só a descoberta (API oficial do YouTube funciona de qualquer IP).
+# Os candidatos vão para a fila `curationQueue` no Firestore; o Mac baixa as legendas e publica
+# (`node servico.mjs instalar` em curadoria-gemini), porque o YouTube bloqueia legendas para IPs de datacenter.
 # Segredos do repositório (Settings → Secrets and variables → Actions):
 #   YOUTUBE_DATA_API_KEY       chave da YouTube Data API v3
 #   FIREBASE_SERVICE_ACCOUNT   JSON da conta de serviço do projeto shadowing-commercial-edromero
@@ -8,11 +10,8 @@ on:
     - cron: "17 9 * * *" # todo dia, 06h17 de Brasília
   workflow_dispatch:
     inputs:
-      max:
-        description: "Máximo de Shorts publicados nesta rodada"
-        default: "60"
       simular:
-        description: "Só simular (não publica nada)"
+        description: "Só simular (não grava a fila)"
         type: boolean
         default: false
 permissions:
@@ -21,9 +20,9 @@ concurrency:
   group: curadoria
   cancel-in-progress: false
 jobs:
-  auto:
+  descobrir:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: "Shadowing Native/curadoria-gemini"
@@ -39,10 +38,7 @@ jobs:
           cache-dependency-path: "Shadowing Native/curadoria-gemini/package-lock.json"
       - run: npm ci
       - run: npm test
-      - name: Curadoria automática
+      - name: Descobrir Shorts em alta e pôr na fila
         env:
-          MAXIMO: ${{ inputs.max || '60' }}
           SIMULAR: ${{ inputs.simular && '--dry-run' || '' }}
-        run: |
-          case "$MAXIMO" in ''|*[!0-9]*) MAXIMO=60 ;; esac
-          node cli.mjs auto --max "$MAXIMO" $SIMULAR
+        run: node cli.mjs descobrir $SIMULAR
